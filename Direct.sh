@@ -10,7 +10,7 @@ set -euo pipefail
 # ─── Constants & configuration ──────────────────────────────────────────────
 
 readonly SCRIPT_NAME="Direct.sh"
-readonly SCRIPT_VERSION="2.2.0"
+readonly SCRIPT_VERSION="2.3.0"
 readonly RAW_URL="https://raw.githubusercontent.com/Salarvand-Education/Direct/main/Direct.sh"
 
 readonly DEFAULT_TEMPLATE_REPO="Salarvand-Education/website-templates"
@@ -38,8 +38,10 @@ readonly -a PACKAGES=(nginx curl jq unzip)
 
 # Runtime state
 TMP_DIR=""
+ZIP_FILE=""
+REPO_DIR=""
 LOG_READY=false
-TEMPLATE_DIR=""
+TOP_DIR=""
 SELECTED_TEMPLATE=""
 TEMPLATE_NAME=""
 SERVER_IP="Unknown"
@@ -51,12 +53,20 @@ SERVER_ISP="Unknown"
 readonly LOG_DEBUG=0 LOG_INFO=1 LOG_WARN=2 LOG_ERROR=3
 readonly -a LEVEL_NAMES=(DEBUG INFO WARN ERROR)
 
-if [[ -t 1 ]]; then
-  readonly -a LEVEL_COLORS=($'\033[0;34m' $'\033[0;32m' $'\033[0;33m' $'\033[0;31m')
+# Lightweight UI: one glyph per level and muted 256-color accents. Plenty of
+# terminals lack emoji width handling, so everything here is single-width.
+if [[ -t 1 && ${NO_COLOR:-} == "" && ${TERM:-} != dumb ]]; then
+  readonly -a LEVEL_COLORS=($'\033[38;5;245m' $'\033[38;5;111m' $'\033[38;5;179m' $'\033[38;5;174m')
+  readonly -a LEVEL_GLYPHS=('·' '›' '!' '✗')
   readonly NC=$'\033[0m'
+  readonly BOLD=$'\033[1m'
+  readonly DIM=$'\033[2m'
+  readonly ACCENT=$'\033[38;5;111m'
+  readonly OK_GREEN=$'\033[38;5;114m'
 else
   readonly -a LEVEL_COLORS=('' '' '' '')
-  readonly NC=''
+  readonly -a LEVEL_GLYPHS=('-' '>' '!' 'x')
+  readonly NC='' BOLD='' DIM='' ACCENT='' OK_GREEN=''
 fi
 
 # A bad LOG_LEVEL would break the arithmetic in log(), so sanitize it first.
@@ -79,19 +89,25 @@ log() {
 
   # The log file always receives every level; the console is filtered.
   if [[ $LOG_READY == true ]]; then
+    local ts
     if [[ $LOG_JSON == true ]]; then
+      # printf's %()T avoids a date subshell on every log line.
+      TZ=UTC0 printf -v ts '%(%Y-%m-%dT%H:%M:%SZ)T' -1
       printf '{"timestamp":"%s","level":"%s","message":"%s"}\n' \
-        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$name" "$(json_escape "$msg")"
+        "$ts" "$name" "$(json_escape "$msg")"
     else
-      printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$name" "$msg"
+      printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1
+      printf '[%s] [%s] %s\n' "$ts" "$name" "$msg"
     fi >>"$LOG_FILE" 2>/dev/null || true
   fi
 
   (( level >= LOG_LEVEL )) || return 0
+  local line
+  printf -v line '%s%s%s %s' "${LEVEL_COLORS[level]}" "${LEVEL_GLYPHS[level]}" "$NC" "$msg"
   if (( level >= LOG_WARN )); then
-    printf '%s[%s]%s %s\n' "${LEVEL_COLORS[level]}" "$name" "$NC" "$msg" >&2
+    printf '%s\n' "$line" >&2
   else
-    printf '%s[%s]%s %s\n' "${LEVEL_COLORS[level]}" "$name" "$NC" "$msg"
+    printf '%s\n' "$line"
   fi
 }
 
@@ -218,15 +234,27 @@ install_packages() {
     return 0
   fi
 
-  info "Installing: ${PACKAGES[*]}"
+  # On a re-run everything is usually installed already, and apt update is
+  # slow - so check first and skip the package-manager work entirely then.
+  local cmd
+  local -a missing=()
+  for cmd in "${PACKAGES[@]}"; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if (( ${#missing[@]} == 0 )); then
+    info "Packages already installed: ${PACKAGES[*]}"
+    return 0
+  fi
+
+  info "Installing: ${missing[*]}"
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
     retry "apt update" apt-get update
-    retry "apt install" apt-get install -y "${PACKAGES[@]}"
+    retry "apt install" apt-get install -y "${missing[@]}"
   elif command -v dnf >/dev/null 2>&1; then
-    retry "dnf install" dnf install -y "${PACKAGES[@]}"
+    retry "dnf install" dnf install -y "${missing[@]}"
   elif command -v apk >/dev/null 2>&1; then
-    retry "apk add" apk add --no-cache "${PACKAGES[@]}"
+    retry "apk add" apk add --no-cache "${missing[@]}"
   else
     die "No supported package manager (apt-get, dnf, apk). Install ${PACKAGES[*]} yourself and set SKIP_PACKAGES=true"
   fi
@@ -236,22 +264,21 @@ install_packages() {
 # ─── Server info (informational only, never fatal) ──────────────────────────
 
 lookup_geo() {
-  local json
+  local json out
 
+  # One jq call per service: pull all three fields as a TSV row.
   if json=$(curl -fsS --max-time 10 'http://ip-api.com/json/?fields=status,query,country,isp' 2>/dev/null) \
-      && [[ $(jq -r '.status // empty' <<<"$json" 2>/dev/null) == success ]]; then
-    SERVER_IP=$(jq -r '.query // "Unknown"' <<<"$json")
-    SERVER_COUNTRY=$(jq -r '.country // "Unknown"' <<<"$json")
-    SERVER_ISP=$(jq -r '.isp // "Unknown"' <<<"$json")
+      && out=$(jq -r 'select(.status == "success") | [.query // "Unknown", .country // "Unknown", .isp // "Unknown"] | @tsv' <<<"$json" 2>/dev/null) \
+      && [[ -n $out ]]; then
+    IFS=$'\t' read -r SERVER_IP SERVER_COUNTRY SERVER_ISP <<<"$out"
     return 0
   fi
 
   debug "ip-api failed, trying ipinfo.io..."
   if json=$(curl -fsS --max-time 10 'https://ipinfo.io/json' 2>/dev/null) \
-      && jq -e '.ip' <<<"$json" >/dev/null 2>&1; then
-    SERVER_IP=$(jq -r '.ip' <<<"$json")
-    SERVER_COUNTRY=$(jq -r '.country // "Unknown"' <<<"$json")
-    SERVER_ISP=$(jq -r '.org // "Unknown"' <<<"$json")
+      && out=$(jq -r 'select(.ip) | [.ip, .country // "Unknown", .org // "Unknown"] | @tsv' <<<"$json" 2>/dev/null) \
+      && [[ -n $out ]]; then
+    IFS=$'\t' read -r SERVER_IP SERVER_COUNTRY SERVER_ISP <<<"$out"
     return 0
   fi
 
@@ -297,65 +324,185 @@ verify_checksum() {
 }
 
 download_template() {
-  local url="https://github.com/${TEMPLATE_REPO}/archive/${TEMPLATE_BRANCH}.zip"
-  info "Downloading $TEMPLATE_REPO@$TEMPLATE_BRANCH"
+  if [[ $DRY_RUN != true && -z $TEMPLATE_SHA256 ]] && command -v git >/dev/null 2>&1; then
+    fetch_template_repo
+  else
+    download_template_zip
+  fi
+}
+
+# Preferred path: partial clone (trees only) and then fetch the blobs of just
+# the one chosen template. The full zip of the templates repo is ~270 MB;
+# this downloads a few MB instead.
+fetch_template_repo() {
+  local url="https://github.com/${TEMPLATE_REPO}.git"
+  info "Fetching $TEMPLATE_REPO@$TEMPLATE_BRANCH (partial clone)"
 
   if [[ $DRY_RUN == true ]]; then
-    info "[DRY-RUN] Would download $url"
-    TEMPLATE_DIR="(dry-run)"
+    info "[DRY-RUN] Would fetch $url"
+    TEMPLATE_NAME="template-1"
+    SELECTED_TEMPLATE="(dry-run)"
     return 0
   fi
 
   mkdir -p "$WORK_DIR"
   TMP_DIR=$(mktemp -d "${WORK_DIR%/}/direct.XXXXXX")
-  local zip="$TMP_DIR/template.zip" extract="$TMP_DIR/extract"
+  REPO_DIR="$TMP_DIR/repo"
 
-  retry "Download template" curl -fsSL --connect-timeout 15 --max-time 180 -o "$zip" "$url"
-  [[ -s $zip ]] || die "Downloaded archive is empty"
-  verify_checksum "$zip" "$TEMPLATE_SHA256"
-
-  mkdir -p "$extract"
-  run "Unzip template" unzip -q "$zip" -d "$extract"
-
-  # A GitHub archive always contains exactly one top-level directory
-  # (<repo>-<ref>), whatever TEMPLATE_REPO / TEMPLATE_BRANCH are.
-  local -a entries=("$extract"/*/)
-  [[ ${#entries[@]} -eq 1 && -d ${entries[0]} ]] \
-    || die "Unexpected archive layout (expected one top-level directory)"
-  TEMPLATE_DIR=${entries[0]%/}
-  info "Template at: $TEMPLATE_DIR"
+  run "Init repo" git init -q "$REPO_DIR"
+  run "Add remote" git -C "$REPO_DIR" remote add origin "$url"
+  # Fetch into a local ref: a bare "fetch origin HEAD" leaves no ref that
+  # later commands can resolve.
+  retry "Fetch template repo" git -C "$REPO_DIR" fetch -q --depth 1 --filter=blob:none origin "${TEMPLATE_BRANCH}:refs/heads/tpl"
 }
 
-cleanup_template() {
-  info "Removing non-template files..."
-  # Only top-level repo clutter is removed, so a template's own files survive.
-  run "Remove repo clutter" find "$TEMPLATE_DIR" -mindepth 1 -maxdepth 1 \
-    \( -name assets -o -name '.*' -o -iname 'README*' -o -name '_config.yml' -o -iname 'LICENSE*' \) \
-    -exec rm -rf {} +
-  run "Remove markdown files" find "$TEMPLATE_DIR" -type f -name '*.md' -delete
+download_template_zip() {
+  local url="https://github.com/${TEMPLATE_REPO}/archive/${TEMPLATE_BRANCH}.zip"
+  info "Downloading $TEMPLATE_REPO@$TEMPLATE_BRANCH (zip)"
+
+  if [[ $DRY_RUN == true ]]; then
+    info "[DRY-RUN] Would download $url"
+    TEMPLATE_NAME="template-1"
+    SELECTED_TEMPLATE="(dry-run)"
+    return 0
+  fi
+
+  mkdir -p "$WORK_DIR"
+  TMP_DIR=$(mktemp -d "${WORK_DIR%/}/direct.XXXXXX")
+  ZIP_FILE="$TMP_DIR/template.zip"
+
+  retry "Download template" curl -fsSL --connect-timeout 15 --max-time 180 -o "$ZIP_FILE" "$url"
+  [[ -s $ZIP_FILE ]] || die "Downloaded archive is empty"
+  verify_checksum "$ZIP_FILE" "$TEMPLATE_SHA256"
 }
 
+# The archive is only *listed* here (fast); just the chosen template is
+# extracted afterwards, instead of unpacking all 150+ templates every run.
 select_random_template() {
   info "Picking random template..."
 
   if [[ $DRY_RUN == true ]]; then
-    SELECTED_TEMPLATE="$TEMPLATE_DIR/template-1"
+    SELECTED_TEMPLATE="(dry-run)"
     TEMPLATE_NAME="template-1"
     info "Using: $TEMPLATE_NAME (dry-run)"
     return 0
   fi
 
-  local -a candidates=()
-  local dir
-  while IFS= read -r -d '' dir; do
-    candidates+=("$dir")
-  done < <(find "$TEMPLATE_DIR" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print0)
+  local -a entries=() candidates=()
+  local -A seen=()
+  local e name
 
-  (( ${#candidates[@]} > 0 )) || die "No templates found in $TEMPLATE_DIR"
+  if [[ -n $REPO_DIR ]]; then
+    # git path: list tree entries of the fetched commit (no blobs downloaded).
+    TOP_DIR=""
+    mapfile -t entries < <(git -C "$REPO_DIR" ls-tree --name-only refs/heads/tpl)
+    for e in "${entries[@]}"; do
+      [[ -n $e ]] || continue
+      [[ -n ${seen[$e]:-} ]] && continue
+      seen[$e]=1
+      case ${e,,} in
+        assets|.*|readme*|_config.yml|license*) ;;
+        *) candidates+=("$e") ;;
+      esac
+    done
+  else
+    mapfile -t entries < <(unzip -Z1 "$ZIP_FILE")
 
-  SELECTED_TEMPLATE=${candidates[RANDOM % ${#candidates[@]}]}
-  TEMPLATE_NAME=${SELECTED_TEMPLATE##*/}
+    # A GitHub archive always contains exactly one top-level directory
+    # (<repo>-<ref>), whatever TEMPLATE_REPO / TEMPLATE_BRANCH are.
+    TOP_DIR=${entries[0]%%/*}
+    [[ -n $TOP_DIR ]] || die "Downloaded archive is empty"
+
+    # Top-level directories, minus the repo clutter (same filter as before).
+    for e in "${entries[@]}"; do
+      name=${e#*/}
+      [[ $name == */* ]] || continue   # top-level file, not a template dir
+      name=${name%%/*}
+      [[ -n ${seen[$name]:-} ]] && continue
+      seen[$name]=1
+      case ${name,,} in
+        assets|.*|readme*|_config.yml|license*) ;;
+        *) candidates+=("$name") ;;
+      esac
+    done
+  fi
+
+  (( ${#candidates[@]} > 0 )) || die "No templates found"
+
+  TEMPLATE_NAME=${candidates[RANDOM % ${#candidates[@]}]}
   info "Using: $TEMPLATE_NAME"
+}
+
+extract_template() {
+  if [[ $DRY_RUN == true ]]; then
+    info "[DRY-RUN] Would extract $TEMPLATE_NAME"
+    return 0
+  fi
+
+  if [[ -n $REPO_DIR ]]; then
+    # Download this template's files in parallel from raw.githubusercontent.com.
+    # A git checkout fetches every blob one at a time (~16s for 33 files);
+    # 8 parallel curls took ~5s on the test server.
+    # Only the files a website needs: templates also ship .md/docs/PSDs we
+    # never serve, and every skipped file is one less download.
+    local sha
+    sha=$(git -C "$REPO_DIR" rev-parse refs/heads/tpl)
+
+    local -a files=()
+    local f
+    while IFS= read -r f; do
+      case ${f,,} in
+        *.html|*.htm|*.css|*.js|*.json|*.php|*.png|*.jpg|*.jpeg|*.gif|*.svg|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.eot|*.otf|*.mp4|*.webm|*.pdf)
+          files+=("$f") ;;
+      esac
+    done < <(git -C "$REPO_DIR" ls-tree -r --name-only refs/heads/tpl -- "$TEMPLATE_NAME")
+
+    SELECTED_TEMPLATE="$REPO_DIR/$TEMPLATE_NAME"
+    if (( ${#files[@]} > 0 )); then
+      mkdir -p "$SELECTED_TEMPLATE"
+      # shellcheck disable=SC2016 # expands inside the inner bash, on purpose
+      run "Download $TEMPLATE_NAME (${#files[@]} files, parallel)" \
+        bash -c 'dir=$1 repo=$2 sha=$3; shift 3; cd "$dir" || exit 1
+          dl() {
+            local f=$1 url
+            # File names may contain spaces or # (e.g. "slider - copy.css"),
+            # so percent-encode each path segment before building the URL.
+            url="https://raw.githubusercontent.com/$2/$3/"
+            local IFS=/
+            local -a segs=($f)
+            local seg i
+            for i in "${!segs[@]}"; do
+              seg=${segs[$i]}
+              seg=${seg//%/%25}
+              seg=${seg// /%20}
+              seg=${seg//#/%23}
+              seg=${seg//\?/%3F}
+              segs[$i]=$seg
+            done
+            url+=$(IFS=/; echo "${segs[*]}")
+            curl -fsSL --create-dirs -o "$f" "$url"
+          }
+          export -f dl
+          printf "%s\n" "$@" | xargs -P 8 -I{} bash -c '"'"'dl "$1" "$2" "$3"'"'"' _ {} "$repo" "$sha"' \
+        _ "$REPO_DIR" "$TEMPLATE_REPO" "$sha" "${files[@]}"
+    else
+      warn "No web files found in $TEMPLATE_NAME; checking out the whole template"
+      run "Checkout $TEMPLATE_NAME" git -C "$REPO_DIR" -c advice.detachedHead=false checkout -q \
+        refs/heads/tpl -- "$TEMPLATE_NAME"
+    fi
+    [[ -d $SELECTED_TEMPLATE ]] || die "Download failed: $TEMPLATE_NAME not found"
+  else
+    local extract="$TMP_DIR/extract"
+    mkdir -p "$extract"
+    run "Extract $TEMPLATE_NAME" unzip -q "$ZIP_FILE" "$TOP_DIR/$TEMPLATE_NAME/*" -d "$extract"
+
+    SELECTED_TEMPLATE="$extract/$TOP_DIR/$TEMPLATE_NAME"
+    [[ -d $SELECTED_TEMPLATE ]] || die "Extraction failed: $TEMPLATE_NAME not found in archive"
+  fi
+
+  # Same as before: markdown files are not part of a template.
+  run "Remove markdown files" find "$SELECTED_TEMPLATE" -type f -name '*.md' -delete
+  info "Extracted: $SELECTED_TEMPLATE"
 }
 
 detect_web_user() {
@@ -428,7 +575,7 @@ restart_nginx() {
       info "Nginx health check passed"
       return 0
     fi
-    sleep 1
+    sleep 0.5
   done
   warn "Nginx health check failed (is port 80 used by another service?)"
 }
@@ -494,8 +641,8 @@ main() {
   init_logging
   trap cleanup EXIT
 
-  info "=== $SCRIPT_NAME v$SCRIPT_VERSION ==="
-  info "Repo: $TEMPLATE_REPO | Branch: $TEMPLATE_BRANCH | Root: $WEB_ROOT"
+  printf '\n  %s%s%s %s%s\n' "$BOLD$ACCENT" "$SCRIPT_NAME" "$NC" "$DIM" "v$SCRIPT_VERSION - VPS setup for direct configs$NC"
+  printf '  %s%s%s\n\n' "$DIM" "$TEMPLATE_REPO@$TEMPLATE_BRANCH -> $WEB_ROOT" "$NC"
   if [[ $DRY_RUN == true ]]; then
     warn "DRY RUN - no changes will be made"
   fi
@@ -509,19 +656,21 @@ main() {
     info "Skipping template (SKIP_TEMPLATE=true)"
   else
     download_template
-    cleanup_template
     select_random_template
+    extract_template
     deploy_template
   fi
 
   restart_nginx
 
-  info "=== Done ==="
-  info "IP: $SERVER_IP | Country: $SERVER_COUNTRY | ISP: $SERVER_ISP"
+  local nginx_now
+  nginx_now=$(nginx_state)
+  printf '\n  %s%s%s\n' "$OK_GREEN" "✓ done" "$NC"
+  printf '  %s%-9s%s %s\n' "$DIM" "ip" "$NC" "$SERVER_IP ($SERVER_COUNTRY, $SERVER_ISP)"
   if [[ $SKIP_TEMPLATE != true ]]; then
-    info "Template: $TEMPLATE_NAME"
+    printf '  %s%-9s%s %s\n' "$DIM" "template" "$NC" "$TEMPLATE_NAME"
   fi
-  info "Web: $WEB_ROOT | Nginx: $(nginx_state)"
+  printf '  %s%-9s%s %s %s(%s)%s\n\n' "$DIM" "web" "$NC" "$WEB_ROOT" "$DIM" "nginx: $nginx_now" "$NC"
 }
 
 main "$@"
